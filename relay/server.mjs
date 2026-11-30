@@ -12,6 +12,7 @@
 
 import { WebSocketServer } from "ws";
 import { cleanPresence } from "../src/presence.js";
+import { editProblem } from "../src/editcheck.js";
 
 const port = Number(process.argv[2] || process.env.COLLAB_PORT || 8787);
 
@@ -78,7 +79,14 @@ const wss = new WebSocketServer({
 });
 
 wss.on("connection", (ws, req) => {
-    const roomName = decodeURIComponent((req.url || "/").replace(/^\/+/, "")) || "default";
+    let roomName;
+    try {
+        roomName = decodeURIComponent((req.url || "/").replace(/^\/+/, "")) || "default";
+    } catch {
+        // A malformed escape (ws://127.0.0.1:8787/%) used to throw here and stop the relay.
+        ws.close(1008, "bad room name");
+        return;
+    }
     const room = getRoom(roomName);
     const client = { id: room.nextClientId++, name: `user${room.nextClientId - 1}`, color: "#888888" };
     room.clients.set(ws, client);
@@ -124,6 +132,14 @@ function handleMessage(ws, room, roomName, client, msg) {
         break; // apps from before 2026-11-25 still send their selection as a lock: ignored
 
     case "edit": {
+        // Checked as on the Cloudflare server (src/editcheck.js): XML the apps would crash on, or that
+        // writes outside the edit's own staves, is refused before it gets a number.
+        const problem = editProblem(msg);
+        if (problem) {
+            send(ws, { type: "edit-rejected", editId: msg.editId, reason: "bad edit", detail: problem });
+            log(`[${roomName}] refused an edit from ${client.name}: ${problem}`);
+            break;
+        }
         // The server decides the order everyone applies edits in (and so who
         // wins when two people change the same measure at once).
         room.seq += 1;

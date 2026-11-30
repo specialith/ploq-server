@@ -5,6 +5,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { base64ToBytes, bytesToBase64, scoreKey, cleanName } from "./http.js";
 import { cleanPresence } from "./presence.js";
+import { editProblem } from "./editcheck.js";
 
 const shortId = (id) => String(id || "").replace(/^[up]_/, "").slice(0, 6);
 
@@ -18,12 +19,14 @@ const MAX_PENDING_BYTES = 32 * 1024 * 1024; // ...or once the stored edits add u
 const RATE_BURST = 120;                     // messages a connection may send at once (a reconnect flushes held edits)...
 const RATE_PER_SEC = 20;                    // ...refilled at this rate
 const EDIT_BURST = 120;                     // edits (2 storage writes each) at once...
+const KICK_MEMORY_MS = 30_000;              // a removed member's joins are refused this long after the kick
 const EDIT_PER_SEC = 5;                     // ...and sustained: protects the daily storage-write budget
 const RATE_CLOSE_AFTER_DROPS = 500;         // dropped messages before the connection is closed
 const MAX_PRESENCE_MSG = 64 * 1024;         // cursor / selection messages (a big select-all fits)
 const SNAPSHOT_BURST = 10;                  // accepted snapshots / structure changes a connection may send at once...
 const SNAPSHOT_REFILL_MS = 3000;            // ...then one more every 3 s (each writes the whole score to R2)
 const SYNC_PAGE = 100;                      // edits read per page when bringing a client up to date
+const FULL_LOG_ASK_MS = 10_000;             // a full log asks everyone for a snapshot at most this often
 
 const editKey = (seq) => `edit:${String(seq).padStart(12, "0")}`;
 
@@ -35,6 +38,12 @@ export class Room extends DurableObject {
                       pendingBytes: 0 };
         // Per-connection rate state, in memory only (a sleeping room has no traffic to limit).
         this.rates = new Map();
+        // userId -> when they were removed from the score (memory only; the race it closes lasts milliseconds).
+        this.recentlyKicked = new Map();
+        // The room's saved score as last written, { key, baseSeq, data (base64) }, so a joiner gets it without
+        // an R2 read and a re-encode inside the no-interleave block. Memory only: after the room sleeps,
+        // the first sync reads R2 once and fills it again.
+        this.snapCache = null;
         ctx.blockConcurrencyWhile(async () => {
             const saved = await ctx.storage.get("meta");
             if (saved) {
@@ -60,6 +69,17 @@ export class Room extends DurableObject {
                 httpMetadata: { contentType: "application/x-musescore" },
                 customMetadata: { baseSeq: String(this.meta.seq), title },
             });
+            this.snapCache = null; // filled by the first sync
+            // Edits the new score replaces (normally none: /init comes before anyone joins). Deleted here so
+            // every stored edit is above baseSeq, which putSnapshot's key-range cleanup relies on.
+            if (this.meta.seq > this.meta.baseSeq) {
+                const old = await this.ctx.storage.list({ prefix: "edit:", end: editKey(this.meta.seq + 1) });
+                const keys = [...old.keys()];
+                for (let i = 0; i < keys.length; i += 128) {
+                    await this.ctx.storage.delete(keys.slice(i, i + 128));
+                }
+            }
+            this.meta.pendingBytes = 0;
             this.meta.projectId = projectId;
             this.meta.hasSnapshot = true;
             this.meta.baseSeq = this.meta.seq;
@@ -73,6 +93,15 @@ export class Room extends DurableObject {
         // the Worker checks membership on every connection).
         if (path === "/kick" && request.method === "POST") {
             const gone = request.headers.get("X-Collab-User-Id") || "";
+            // A join that passed the membership check just before the removal may reach the room just after
+            // this kick: remember the removal for a little while and refuse such joins too.
+            const now = Date.now();
+            for (const [id, at] of this.recentlyKicked) {
+                if (now - at >= KICK_MEMORY_MS) {
+                    this.recentlyKicked.delete(id);
+                }
+            }
+            this.recentlyKicked.set(gone, now);
             for (const ws of this.sockets()) {
                 if (this.info(ws).userId === gone) {
                     try {
@@ -94,6 +123,7 @@ export class Room extends DurableObject {
                 }
             }
             await this.ctx.storage.deleteAll();
+            this.snapCache = null;
             this.meta = { seq: 0, nextClientId: 1, baseSeq: 0, hasSnapshot: false, title: "", projectId: "", lastCompactAsk: 0,
                           pendingBytes: 0 };
             return new Response("ok");
@@ -111,6 +141,13 @@ export class Room extends DurableObject {
 
         const pair = new WebSocketPair();
         const [client, server] = Object.values(pair);
+        const kickedAt = this.recentlyKicked.get(userId);
+        if (kickedAt !== undefined && Date.now() - kickedAt < KICK_MEMORY_MS) {
+            this.ctx.acceptWebSocket(server);
+            server.close(4003, "removed from this score");
+            return new Response(null, { status: 101, webSocket: client });
+        }
+        this.recentlyKicked.delete(userId);
         const refused = await this.refusal(projectId);
         if (refused) {
             this.ctx.acceptWebSocket(server);
@@ -147,7 +184,10 @@ export class Room extends DurableObject {
     }
 
     broadcast(msg, except) {
-        const text = JSON.stringify(msg);
+        this.broadcastText(JSON.stringify(msg), except);
+    }
+
+    broadcastText(text, except) {
         for (const ws of this.sockets()) {
             if (ws !== except) {
                 try {
@@ -196,15 +236,16 @@ export class Room extends DurableObject {
             // The account name is authoritative; the colour is the app's choice.
             me.color = String(msg.color || me.color).slice(0, 16);
             ws.serializeAttachment(me);
+            const peers = this.peersOf(this.sockets());
             this.send(ws, {
                 type: "welcome",
                 clientId: me.id,
                 name: me.name,
                 seq: this.meta.seq,
-                peers: this.peersOf(this.sockets()),
+                peers,
                 snapshot: { exists: this.meta.hasSnapshot, baseSeq: this.meta.baseSeq, title: this.meta.title },
             });
-            this.broadcast({ type: "presence", peers: this.peersOf(this.sockets()) }, ws);
+            this.broadcast({ type: "presence", peers }, ws);
             break;
         }
 
@@ -221,8 +262,15 @@ export class Room extends DurableObject {
             // answers snapshot-request gets its edits refused until one arrives.
             if (this.meta.seq - this.meta.baseSeq >= MAX_PENDING_EDITS || (this.meta.pendingBytes || 0) >= MAX_PENDING_BYTES) {
                 this.send(ws, { type: "edit-rejected", editId: msg.editId, reason: "too many edits since the last saved score" });
-                // Anyone connected can save the score, not only this sender (who may never answer).
-                this.broadcast({ type: "snapshot-request" });
+                // Anyone connected can save the score, not only this sender (who may never answer). Not on every
+                // refused edit, though: each ask makes every member upload the whole score, one room stall each.
+                const now = Date.now();
+                if (now - (this.lastFullAsk || 0) >= FULL_LOG_ASK_MS) {
+                    this.lastFullAsk = now;
+                    this.broadcast({ type: "snapshot-request" });
+                } else {
+                    this.send(ws, { type: "snapshot-request" });
+                }
                 break;
             }
             // Every numbered edit must be in the log, or a client catching up later would skip it
@@ -234,11 +282,20 @@ export class Room extends DurableObject {
                 this.send(ws, { type: "edit-rejected", editId: msg.editId, reason: "too big" });
                 break;
             }
+            // XML the apps would crash on or that writes outside the edit's own staves is never numbered,
+            // stored or replayed (see editcheck.js; after the size check, so it never reads more than that).
+            // The app sends the whole score instead, as for "too big".
+            const problem = editProblem(msg);
+            if (problem) {
+                this.send(ws, { type: "edit-rejected", editId: msg.editId, reason: "bad edit", detail: problem });
+                break;
+            }
             this.meta.seq = out.seq;
-            await this.ctx.storage.put(editKey(out.seq), text);
             this.meta.pendingBytes = (this.meta.pendingBytes || 0) + text.length;
-            await this.saveMeta();
-            this.broadcast(out, ws);
+            // Both writes in one call: one atomic storage batch instead of two awaited round trips. The
+            // output gate still holds the broadcast and the ack back until they are stored.
+            await this.ctx.storage.put({ [editKey(out.seq)]: text, meta: this.meta });
+            this.broadcastText(text, ws);
             this.send(ws, { type: "ack", seq: out.seq, editId: msg.editId });
 
             const pending = this.meta.seq - this.meta.baseSeq;
@@ -353,16 +410,25 @@ export class Room extends DurableObject {
             customMetadata: { baseSeq: String(baseSeq), title },
         });
 
-        const old = await this.ctx.storage.list({ prefix: "edit:", end: editKey(baseSeq + 1) });
-        const stale = [...old.keys()];
-        let staleBytes = 0;
-        for (const v of old.values()) {
-            staleBytes += typeof v === "string" ? v.length : 0;
+        // The edits this score already contains are seqs baseSeq_old+1..baseSeq (every stored edit is above the
+        // room's baseSeq: /init and earlier snapshots deleted the rest). Delete them by key instead of loading up
+        // to MAX_PENDING_BYTES of edit text just to measure it. What's left after baseSeq is a handful of edits at
+        // most; their sizes are the new pendingBytes.
+        const stale = [];
+        for (let s = Math.max(0, this.meta.baseSeq) + 1; s <= baseSeq; s++) {
+            stale.push(editKey(s));
         }
-        this.meta.pendingBytes = Math.max(0, (this.meta.pendingBytes || 0) - staleBytes);
         for (let i = 0; i < stale.length; i += 128) {
             await this.ctx.storage.delete(stale.slice(i, i + 128));
         }
+        let pendingBytes = 0;
+        if (baseSeq < this.meta.seq) {
+            const rest = await this.ctx.storage.list({ prefix: "edit:", start: editKey(baseSeq + 1) });
+            for (const v of rest.values()) {
+                pendingBytes += typeof v === "string" ? v.length : 0;
+            }
+        }
+        this.meta.pendingBytes = pendingBytes;
 
         this.meta.hasSnapshot = true;
         this.meta.baseSeq = baseSeq;
@@ -371,13 +437,16 @@ export class Room extends DurableObject {
             this.meta.seq = baseSeq;
         }
         await this.saveMeta();
-        // One D1 write per new title or per minute, not per snapshot (D1 writes are a daily budget).
+        this.snapCache = { key: scoreKey(this.meta.projectId), baseSeq, data };
+        // One D1 write per new title or per minute, not per snapshot (D1 writes are a daily budget). Not awaited:
+        // it's only the dashboard's title and date, and waiting for it held every other message in the room back.
         const now = Date.now();
         if (title !== this.lastDbTitle || now - (this.lastDbWrite || 0) >= 60_000) {
             this.lastDbTitle = title;
             this.lastDbWrite = now;
-            await this.env.DB.prepare("UPDATE projects SET title = ?, updated_at = ? WHERE id = ?")
-                .bind(title, now, this.meta.projectId).run();
+            this.ctx.waitUntil(this.env.DB.prepare("UPDATE projects SET title = ?, updated_at = ? WHERE id = ?")
+                .bind(title, now, this.meta.projectId).run()
+                .catch((e) => console.error("room: title update:", e && e.stack || e)));
         }
 
         if (structureFrom) {
@@ -395,13 +464,12 @@ export class Room extends DurableObject {
     async sync(ws, sinceSeq) {
         let from = sinceSeq;
         if (sinceSeq < this.meta.baseSeq || sinceSeq > this.meta.seq) {
-            const obj = this.meta.hasSnapshot ? await this.env.SCORES.get(scoreKey(this.meta.projectId)) : null;
-            if (!obj) {
+            const data = await this.snapshotData();
+            if (data === null) {
                 this.send(ws, { type: "no-snapshot", seq: this.meta.seq });
                 return;
             }
-            const bytes = new Uint8Array(await obj.arrayBuffer());
-            this.send(ws, { type: "snapshot", baseSeq: this.meta.baseSeq, title: this.meta.title, data: bytesToBase64(bytes) });
+            this.send(ws, { type: "snapshot", baseSeq: this.meta.baseSeq, title: this.meta.title, data });
             from = this.meta.baseSeq;
         }
         // In pages: the log can hold up to MAX_PENDING_BYTES, too much to load at once.
@@ -423,6 +491,26 @@ export class Room extends DurableObject {
             start = last + "\u0000"; // the first key after the last one sent
         }
         this.send(ws, { type: "synced", seq: this.meta.seq });
+    }
+
+    //! The room's saved score as base64: from memory when that copy is the current one, else from R2 (then kept).
+    //! null when the room has none.
+    async snapshotData() {
+        if (!this.meta.hasSnapshot) {
+            return null;
+        }
+        const key = scoreKey(this.meta.projectId);
+        const c = this.snapCache;
+        if (c && c.key === key && c.baseSeq === this.meta.baseSeq) {
+            return c.data;
+        }
+        const obj = await this.env.SCORES.get(key);
+        if (!obj) {
+            return null;
+        }
+        const data = bytesToBase64(new Uint8Array(await obj.arrayBuffer()));
+        this.snapCache = { key, baseSeq: this.meta.baseSeq, data };
+        return data;
     }
 
     //! Token bucket per connection; a connection that keeps flooding is closed.
@@ -492,9 +580,10 @@ export class Room extends DurableObject {
         } catch {
             // already closed
         }
+        // One presence message for everyone left (it was rebuilt, and every attachment read again, per person).
         const others = this.sockets().filter((s) => s !== ws);
-        for (const s of others) {
-            this.send(s, { type: "presence", peers: this.peersOf(others) });
+        if (others.length) {
+            this.broadcastText(JSON.stringify({ type: "presence", peers: this.peersOf(others) }), ws);
         }
     }
 

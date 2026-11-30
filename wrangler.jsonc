@@ -26,7 +26,9 @@
 	],
 	"r2_buckets": [
 		// Created on the first deploy too. R2 must be enabled on your Cloudflare account.
-		{ "binding": "SCORES", "bucket_name": "ploq-scores" }
+		{ "binding": "SCORES", "bucket_name": "ploq-scores" },
+		// The web editor's files (src/editor.js): uploaded by scripts/editor-upload.mjs. Optional.
+		{ "binding": "EDITOR", "bucket_name": "ploq-editor" }
 	],
 	// Rate limits (approximate, per Cloudflare location; period must be 10 or 60 s).
 	// The ids are any numbers not used by another Worker on your account.

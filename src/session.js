@@ -10,9 +10,15 @@ const COOKIE_ATTRS = "HttpOnly; Secure; SameSite=Lax; Path=/";
 export const sessionCookie = (token) => `${COOKIE_NAME}=${token}; ${COOKIE_ATTRS}; Max-Age=${TOKEN_DAYS * 86400}`;
 export const clearedCookie = () => `${COOKIE_NAME}=; ${COOKIE_ATTRS}; Max-Age=0`;
 
-//! The signed-in user: their users row (id, name, ... whatever columns the database has),
-//! plus token_hash and via: "bearer" | "cookie"; or null.
-export async function userFromRequest(request, env) {
+const USER_SQL = "SELECT u.*, t.token_hash FROM tokens t JOIN users u ON u.id = t.user_id "
+    + "WHERE t.token_hash = ? AND t.created_at > ?";
+
+//! The signed-in user's id, as SQL for a statement sent along with the sign-in lookup
+//! (userWithRow). Its two parameters are the token hash and the oldest accepted sign-in time.
+export const SIGNED_IN_USER_ID = "(SELECT user_id FROM tokens WHERE token_hash = ? AND created_at > ?)";
+
+//! The request's sign-in, before any lookup: {hash, since, via} or null.
+async function requestSession(request) {
     let token = bearer(request);
     let via = "bearer";
     if (!token) {
@@ -22,11 +28,34 @@ export async function userFromRequest(request, env) {
     if (!token) {
         return null;
     }
-    const user = await env.DB.prepare(
-        "SELECT u.*, t.token_hash FROM tokens t JOIN users u ON u.id = t.user_id "
-        + "WHERE t.token_hash = ? AND t.created_at > ?")
-        .bind(await sha256Hex(token), Date.now() - TOKEN_DAYS * 86400_000).first();
-    return user ? { ...user, via } : null;
+    return { hash: await sha256Hex(token), since: Date.now() - TOKEN_DAYS * 86400_000, via };
+}
+
+//! The signed-in user: their users row (id, name, ... whatever columns the database has),
+//! plus token_hash and via: "bearer" | "cookie"; or null.
+export async function userFromRequest(request, env) {
+    const s = await requestSession(request);
+    if (!s) {
+        return null;
+    }
+    const user = await env.DB.prepare(USER_SQL).bind(s.hash, s.since).first();
+    return user ? { ...user, via: s.via } : null;
+}
+
+//! The signed-in user (as userFromRequest) and one more row, in a single trip to the database:
+//! statement(hash, since) makes the second query, which finds the user with SIGNED_IN_USER_ID.
+//! Returns {user, row}; row is null when there's no such row or nobody is signed in.
+export async function userWithRow(request, env, statement) {
+    const s = await requestSession(request);
+    if (!s) {
+        return { user: null, row: null };
+    }
+    const [u, r] = await env.DB.batch([env.DB.prepare(USER_SQL).bind(s.hash, s.since), statement(s.hash, s.since)]);
+    const found = u.results && u.results[0];
+    if (!found) {
+        return { user: null, row: null };
+    }
+    return { user: { ...found, via: s.via }, row: (r.results && r.results[0]) || null };
 }
 
 //! A new sign-in for `userId`. kind: "web" (browser) or "app". Returns the

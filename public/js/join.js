@@ -23,18 +23,26 @@ route(/^\/j\/([0-9a-f]{24})$/, async (code) => {
     const scoreTitle = invite.data.title || "Untitled score";
     const msg = message();
     let action;
+    let browser = null;
     if (me.ok) {
-        action = el("button", { class: "button", type: "button", onclick: async () => {
+        // Accept, then open the score in the app (/open/<id>) or in the web editor (/compose/<id>).
+        const join = (where) => async () => {
             action.disabled = true;
+            if (browser) browser.disabled = true;
             msg.show("");
             const r = await api(`/api/invites/${code}/accept`, { method: "POST" });
             if (r.ok && typeof r.data.projectId === "string" && PROJECT_ID.test(r.data.projectId)) {
-                location.assign(`/open/${r.data.projectId}`);
+                location.assign(`/${where}/${r.data.projectId}`);
                 return;
             }
             action.disabled = false;
+            if (browser) browser.disabled = false;
             msg.show(r.ok ? WENT_WRONG : r.status === 404 ? INVALID_INVITE : r.data.error, true);
-        } }, "Join and open in Ploq");
+        };
+        action = el("button", { class: "button", type: "button", onclick: join("open") }, "Join and open in Ploq");
+        if (invite.data.editor === true) {
+            browser = el("button", { class: "button outline", type: "button", onclick: join("compose") }, "Open in browser");
+        }
     } else if (me.status === 401) {
         action = el("a", { class: "button", href: signInUrl(`/j/${code}`) }, "Sign in to join");
     } else {
@@ -45,7 +53,7 @@ route(/^\/j\/([0-9a-f]{24})$/, async (code) => {
         el("div", { class: "score-head" },
             el("p", { class: "copy" }, `${invite.data.inviter || "Someone"} invited you to edit`),
             title(scoreTitle, "long")),
-        el("div", { class: "actions" }, action),
+        el("div", { class: "actions" }, ...[action, browser].filter(Boolean)),
         msg);
 });
 

@@ -82,6 +82,21 @@ the whole server holds 500 (each score keeps at most about 18 MB, so 500 stay in
 example `"vars": { "SCORE_LIMIT": "50", "SERVER_SCORE_LIMIT": "1000" }` (a number, or
 `"unlimited"`), and deploy again.
 
+### The web editor (optional)
+
+Ploq also runs in the browser: a score opens at `https://your.server/compose/<scoreId>`, and invite
+pages offer **Open in browser**. The editor is the Ploq app built for WebAssembly. It runs entirely
+in the browser and talks only to the server that served it. This server doesn't include the build
+(the `.wasm` is about 80 MB). Build it from [ploq-app](https://github.com/specialith/ploq-app) (see its
+`tools/collab/web/README.md`), then upload it to the `EDITOR` bucket:
+
+```sh
+node scripts/editor-upload.mjs <path to the build> <version name>
+```
+
+A new upload switches open pages over without a deploy. Until a build is uploaded, `/compose`
+answers 404 and invite pages don't offer it.
+
 **https is required for the website.** The session cookie is `Secure`, which browsers keep only
 over https (or on `localhost` / `127.0.0.1`). `workers.dev` addresses and Cloudflare custom
 domains are https already. The desktop app signs in with its own token and is not affected.
@@ -94,6 +109,7 @@ domains are https already. The desktop app signs in with its own token and is no
 | `src/room.js` | The `Room` Durable Object (one per score: orders edits, tracks who is connected, catches late joiners up) |
 | `src/projects.js` | Scores: create, upload, list, invites, members, delete, Open in Ploq |
 | `src/auth.js`, `session.js` | Name sign-in, sessions, device links |
+| `src/editor.js`, `scripts/editor-upload.mjs` | The web editor's page (`/compose/<id>`) and files (`/web/<version>/...`, from the `EDITOR` R2 bucket) |
 | `src/site.js`, `public/` | The website: one page shell for every page path, plus `app.js` and `js/*.js`, `app.css`, fonts and images, served as static assets |
 | `migrations/` | D1 schema (accounts, sessions, scores, members, invites, sign-in codes) |
 | `relay/server.mjs` | A tiny local relay for app development without Cloudflare (no accounts) |
@@ -180,6 +196,9 @@ npm test                # rooms and sync against the local relay (relay/), which
   handled by the server or dropped.
 - Every edit the Room numbers is kept until a newer saved score contains it, so a client catching up
   never misses one; an edit too big to keep is refused before it gets a number.
+- Edits are checked before they get a number (`src/editcheck.js`): XML with numbers the apps can't
+  divide by (a zero denominator, a tuplet ratio of 0) or positions outside the staves the edit
+  claims is refused, so it is never passed on, stored or replayed.
 - Rate limits cover sign-up, sign-in codes and device links, and changes.
 
 Found a security problem? Please report it privately through GitHub's

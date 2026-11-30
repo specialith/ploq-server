@@ -32,7 +32,7 @@ test("every page path gets the shell with the strict policy", async () => {
         assert.equal(r.headers.get("content-security-policy"), SITE_CSP);
         assert.equal(r.headers.get("x-frame-options"), "DENY");
         assert.equal(r.headers.get("referrer-policy"), "no-referrer");
-        assert.equal(r.headers.get("cache-control"), "no-store");
+        assert.equal(r.headers.get("cache-control"), "no-cache");
         assert.match(await r.text(), /<link rel="stylesheet" href="\/app.css">/);
     }
 });

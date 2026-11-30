@@ -115,7 +115,7 @@ export async function previewDeviceLink(request, env, code) {
 }
 
 //! POST /api/device/<code>: redeem a device link once and start a browser session.
-export async function redeemDeviceLink(request, env, code) {
+export async function redeemDeviceLink(request, env, code, ctx = null) {
     if (!(await allowed(env.LOGIN_LIMITER, clientIp(request)))) {
         return fail(429, "Too many attempts. Wait a minute and try again.");
     }
@@ -123,7 +123,13 @@ export async function redeemDeviceLink(request, env, code) {
     const row = await env.DB.prepare(
         "DELETE FROM login_codes WHERE code_hash = ? AND purpose = 'device' AND expires_at >= ? RETURNING user_id")
         .bind(await sha256Hex(code), Date.now()).first();
-    await env.DB.prepare("DELETE FROM login_codes WHERE expires_at < ?").bind(Date.now()).run();
+    // Expired codes are tidied after the answer is sent when the runtime allows (ctx), not before.
+    const tidy = env.DB.prepare("DELETE FROM login_codes WHERE expires_at < ?").bind(Date.now()).run();
+    if (ctx) {
+        ctx.waitUntil(tidy.catch((e) => console.error("login codes cleanup:", e && e.stack || e)));
+    } else {
+        await tidy;
+    }
     const user = row && await env.DB.prepare("SELECT name FROM users WHERE id = ?").bind(row.user_id).first();
     if (!user) {
         return fail(404, DEVICE_EXPIRED);

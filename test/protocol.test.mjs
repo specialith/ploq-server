@@ -79,13 +79,17 @@ if (external) {
     const page = await fetch(inviteUrl.replace(/^https?:\/\/[^/]+/, http));
     const html = await page.text();
     const csp = page.headers.get("content-security-policy") || "";
-    check(page.status === 200 && html.includes('<script type="module" src="/app.js"></script>') && /script-src 'self';/.test(csp)
+    // A site that names its files by content hash (ploq.app) loads /app.js?v=<hash> and allows only its
+    // import map's exact hash besides its own files; a plain server loads /app.js with 'self' alone.
+    const v = String.raw`(?:\?v=[0-9A-Za-z_-]+)?`;
+    check(page.status === 200 && new RegExp(String.raw`<script type="module" src="/app\.js${v}"></script>`).test(html)
+          && /script-src 'self'(?: 'sha256-[A-Za-z0-9+/]+=*')?;/.test(csp)
           && !/unsafe-inline/.test(csp), "the invite page loads, with a strict script policy (own script only, no unsafe-inline)");
     // The page itself is drawn by the client (no browser here): the shell preloads the
     // module with the invite page, and that module asks for the invite and offers to join.
     // (js/join.js on a plain server; js/score.js on ploq.app, whose site adds the score page.)
-    const moduleFile = ["js/join.js", "js/score.js"].find((f) => html.includes(`<link rel="modulepreload" href="/${f}">`));
-    const pageModule = moduleFile ? await fetch(`${http}/${moduleFile}`).then((r) => (r.ok ? r.text() : "")) : "";
+    const preload = html.match(new RegExp(String.raw`<link rel="modulepreload" href="/(js/(?:join|score)\.js${v})">`));
+    const pageModule = preload ? await fetch(`${http}/${preload[1]}`).then((r) => (r.ok ? r.text() : "")) : "";
     check(pageModule.includes("route(/^\\/j\\/([0-9a-f]{24})$/") && pageModule.includes("/api/invites/${code}")
           && pageModule.includes("invited you to edit") && pageModule.includes("Join and open in Ploq")
           && pageModule.includes("Sign in to join"), "the invite page's script asks for the invite and offers to join");
@@ -257,6 +261,41 @@ try {
     await new Promise(r => setTimeout(r, 50));
     check(!a.inbox.concat(b.inbox).some(m => ["locks", "lock-denied", "edit-rejected"].includes(m.type)),
           "no lock messages or rejections");
+
+    // --- Edits the apps would crash on, or that write outside their own staves (src/editcheck.js) ---
+    // Refused before they get a number: never passed on, stored or replayed to someone opening the score
+    // later (a len="1/0" edit crashed every collaborator on x86, then everyone who opened the score).
+    {
+        const range = { tickFrom: 0, tickTo: 1920, staffFrom: 0, staffTo: 1 };
+        const good = '<?xml version="1.0" encoding="UTF-8"?><StaffList version="4.70" tick="0/1" len="1/1" staff="0" staves="1">'
+            + '<Staff id="0"><voiceOffset><voice id="0">0</voice></voiceOffset>'
+            + "<Rest><durationType>measure</durationType><duration>4/4</duration></Rest></Staff></StaffList>";
+        const bad = [
+            good.replace('len="1/1"', 'len="1/0"'),
+            good.replace("<Rest>", "<location><fractions>1/0</fractions></location><Rest>"),
+            good.replace("<Rest>", "<Rest><voice>99</voice>"),
+            good.replace("<Rest>", "<Tuplet><normalNotes>0</normalNotes><actualNotes>3</actualNotes></Tuplet><Rest>"),
+            good.replace('<Staff id="0">', '<Staff id="0"><location><staves>3</staves></location>'),
+            good.replace('len="1/1"', 'len="1920"'),
+            good.replace('<voice id="0">0</voice>', '<voice id="0">999999999</voice>'),
+            good.replace('<Staff id="0">', '<Staff id="0 ">'),
+        ];
+        const seqBefore = Math.max(...a.inbox.concat(b.inbox).filter(m => m.type === "ack" || m.type === "edit").map(m => m.seq));
+        bad.forEach((xml, i) => a.ws.send(JSON.stringify({ type: "edit", editId: 100 + i, ...range, xml })));
+        const refusals = [];
+        for (let i = 0; i < bad.length; i++) {
+            refusals.push(await waitFor(a.inbox, m => (m.type === "edit-rejected" || m.type === "ack") && m.editId === 100 + i, 5000));
+        }
+        check(refusals.every(m => m.type === "edit-rejected" && m.reason === "bad edit" && typeof m.detail === "string"),
+              `edits with a zero denominator, a tuplet ratio of 0 or a position outside their staves are refused ('bad edit'): `
+              + refusals.map(m => m.detail || m.type).join("; "));
+        a.ws.send(JSON.stringify({ type: "edit", editId: 110, ...range, xml: good }));
+        const goodAck = await waitFor(a.inbox, m => m.type === "ack" && m.editId === 110, 5000);
+        const goodEdit = await waitFor(b.inbox, m => m.type === "edit" && m.editId === 110, 5000);
+        check(goodAck.seq === seqBefore + 1 && goodEdit.xml === good
+              && !b.inbox.some(m => m.type === "edit" && m.editId >= 100 && m.editId < 110),
+              "...nobody else gets them, and a real edit after them takes the next number");
+    }
 
     // A browser page (which always sends Origin) must be refused.
     const browserRefused = await new Promise((resolve) => {

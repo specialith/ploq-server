@@ -26,6 +26,13 @@ async function initRoomScore(env, projectId, room, title, bytes) {
     return r.ok;
 }
 
+//! Where an invite link points. The web editor (ploq.app/compose/<id>) calls the API on the website's
+//! address and only accepts a link on that same address, so it gets one there (ploq.app/j/<code> is
+//! the invite page itself). The app, and self-hosts without a separate website, get PUBLIC_ORIGIN.
+export function inviteOrigin(url, config, publicOrigin) {
+    return config.siteOrigin && url.origin === config.siteOrigin ? config.siteOrigin : publicOrigin;
+}
+
 //! The user's role in a project ("owner" | "editor"), or null.
 export async function roleIn(env, projectId, userId) {
     const row = await env.DB.prepare("SELECT role FROM members WHERE project_id = ? AND user_id = ?")
@@ -36,18 +43,20 @@ export async function roleIn(env, projectId, userId) {
 //! Delete a score for good: its invites, login codes, members and row, the saved file in R2,
 //! and the live room's data. Returns true when this call removed the score (false if already gone).
 export async function deleteScore(env, projectId) {
-    const project = await env.DB.prepare("SELECT room FROM projects WHERE id = ?").bind(projectId).first();
+    // One batch (one trip, one transaction): the room is read before the row goes.
     const results = await env.DB.batch([
+        env.DB.prepare("SELECT room FROM projects WHERE id = ?").bind(projectId),
         env.DB.prepare("DELETE FROM invites WHERE project_id = ?").bind(projectId),
         env.DB.prepare("DELETE FROM login_codes WHERE project_id = ?").bind(projectId),
         env.DB.prepare("DELETE FROM members WHERE project_id = ?").bind(projectId),
         env.DB.prepare("DELETE FROM projects WHERE id = ?").bind(projectId),
     ]);
-    await env.SCORES.delete(scoreKey(projectId));
-    if (project) {
-        await roomStub(env, project.room).fetch("https://room/purge", { method: "POST" });
-    }
-    return results[3].meta.changes === 1;
+    const project = results[0].results && results[0].results[0];
+    await Promise.all([
+        env.SCORES.delete(scoreKey(projectId)),
+        project && roomStub(env, project.room).fetch("https://room/purge", { method: "POST" }),
+    ]);
+    return results[4].meta.changes === 1;
 }
 
 //! Undo a create whose score couldn't be stored, so the slot isn't used up.
@@ -111,7 +120,9 @@ export async function createProject(env, config, user, title, hooks = {}) {
 }
 
 //! Handles /api/projects... and invite accept for a signed-in user; null if the path isn't ours.
-export async function handleProjects({ request, env, config, user, url, path, method, publicOrigin, hooks = {} }) {
+//! `score` ({projectId, project, role}, optional): that score's row (with owner_name) and this user's role,
+//! already looked up along with the sign-in; without it they are read here.
+export async function handleProjects({ request, env, config, user, url, path, method, publicOrigin, hooks = {}, score = null }) {
     const fields = (row) => (hooks.projectFields ? hooks.projectFields(row) : {});
     const gate = (project, role, action) => (hooks.gate ? hooks.gate(project, role, action) : null);
     let m;
@@ -131,6 +142,30 @@ export async function handleProjects({ request, env, config, user, url, path, me
         const body = await readJson(request);
         const p = await createProject(env, config, user, cleanName(body.title, 128) || "Untitled score", hooks);
         return p.error || json(p);
+    }
+
+    // A new, empty score (the website's "New score", opened in the web editor): the blank piano
+    // template from the site's own files, stored like an upload (same score limits).
+    if (path === "/api/projects/new" && method === "POST") {
+        const body = await readJson(request);
+        const tpl = env.ASSETS ? await env.ASSETS.fetch(new Request(new URL("/templates/blank-piano.mscz", request.url))) : null;
+        if (!tpl || !tpl.ok) {
+            return fail(500, "Couldn't make a new score. Try again.");
+        }
+        const bytes = new Uint8Array(await tpl.arrayBuffer());
+        const p = await createProject(env, config, user, cleanName(body.title, 128) || "Untitled score", hooks);
+        if (p.error) {
+            return p.error;
+        }
+        let stored = false;
+        try {
+            stored = await initRoomScore(env, p.projectId, p.room, p.title, bytes);
+        } catch { /* treated as not stored */ }
+        if (!stored) {
+            await removeProject(env, p.projectId);
+            return fail(500, "Couldn't make a new score. Try again.");
+        }
+        return json(p);
     }
 
     if (path === "/api/projects/upload" && method === "POST") {
@@ -163,24 +198,27 @@ export async function handleProjects({ request, env, config, user, url, path, me
     if (m) {
         const projectId = m[1];
         const sub = m[2] || "";
-        const role = await roleIn(env, projectId, user.id);
+        const known = score && score.projectId === projectId ? score : null;
+        const role = known ? known.role : await roleIn(env, projectId, user.id);
         if (!role) {
             return fail(403, "You're not in this score. Ask its owner for an invite link.");
         }
+        //! The score's row with owner_name (null if it's gone).
+        const projectRow = async () => (known ? known.project : env.DB.prepare("SELECT p.*, u.name AS owner_name FROM projects p "
+            + "LEFT JOIN users u ON u.id = p.owner_id WHERE p.id = ?").bind(projectId).first());
         const ownerOnly = () => fail(403, "Only the score's owner can do that.");
 
         if (sub === "" && method === "GET") {
-            const p = await env.DB.prepare("SELECT p.*, u.name AS owner_name FROM projects p "
-                + "JOIN users u ON u.id = p.owner_id WHERE p.id = ?").bind(projectId).first();
+            const p = await projectRow();
             if (!p) {
                 return fail(404, "not found");
             }
-            return json({ projectId, title: p.title, role, ownerName: p.owner_name, updatedAt: p.updated_at, ...fields(p) });
+            return json({ projectId, title: p.title, role, ownerName: p.owner_name, updatedAt: p.updated_at, room: p.room, ...fields(p) }); // room: members only (the web editor joins with it)
         }
 
         // "Open in Ploq": a one-time link that signs the app in and opens the score.
         if (sub === "/open" && method === "POST") {
-            const project = await env.DB.prepare("SELECT * FROM projects WHERE id = ?").bind(projectId).first();
+            const project = await projectRow();
             const refused = project && gate(project, role, "open");
             if (refused) {
                 return refused;
@@ -199,7 +237,7 @@ export async function handleProjects({ request, env, config, user, url, path, me
             const now = Date.now();
             await env.DB.prepare("INSERT INTO invites (code, project_id, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?)")
                 .bind(code, projectId, user.id, now, now + INVITE_DAYS * 86400_000).run();
-            return json({ code, url: `${publicOrigin}/j/${code}` });
+            return json({ code, url: `${inviteOrigin(url, config, publicOrigin)}/j/${code}` });
         }
 
         if (sub === "/invites" && method === "DELETE") {
@@ -225,11 +263,13 @@ export async function handleProjects({ request, env, config, user, url, path, me
             if (mm[1] === user.id) {
                 return fail(400, "You own this score. Delete it instead.");
             }
-            await env.DB.prepare("DELETE FROM members WHERE project_id = ? AND user_id = ?").bind(projectId, mm[1]).run();
-            // Their invite link would let them straight back in: turn the score's links off. The owner
-            // makes a new one for the people they still want to invite.
-            await env.DB.prepare("DELETE FROM invites WHERE project_id = ?").bind(projectId).run();
-            const project = await env.DB.prepare("SELECT room FROM projects WHERE id = ?").bind(projectId).first();
+            // Their invite link would let them straight back in: turn the score's links off too (one batch).
+            // The owner makes a new one for the people they still want to invite.
+            await env.DB.batch([
+                env.DB.prepare("DELETE FROM members WHERE project_id = ? AND user_id = ?").bind(projectId, mm[1]),
+                env.DB.prepare("DELETE FROM invites WHERE project_id = ?").bind(projectId),
+            ]);
+            const project = await projectRow();
             if (project) {
                 await roomStub(env, project.room).fetch("https://room/kick", { method: "POST", headers: { "X-Collab-User-Id": mm[1] } });
             }

@@ -39,10 +39,11 @@
 //   Each route hook returns a Response, or null to carry on.
 
 import { siteResponse } from "./site.js";
+import { editorResponse, editorAvailable } from "./editor.js";
 import { getConfig as coreConfig } from "./config.js";
-import { handleProjects, roleIn } from "./projects.js";
+import { handleProjects } from "./projects.js";
 import { SECURITY_HEADERS, json, fail, randomHex, sha256Hex, sha256Base64url, cleanName, readJson, allowed, clientIp } from "./http.js";
-import { userFromRequest, startSession, withCookie, createUserWithSession } from "./session.js";
+import { userFromRequest, userWithRow, SIGNED_IN_USER_ID, startSession, withCookie, createUserWithSession } from "./session.js";
 import { signup, signout, createDeviceLink, previewDeviceLink, redeemDeviceLink } from "./auth.js";
 
 const LOGIN_CODE_MINUTES = 5;
@@ -81,6 +82,10 @@ export function createApp(ext = {}) {
                 if (page) {
                     return page;
                 }
+                const editor = await editorResponse(path, env, method); // the web editor (src/editor.js)
+                if (editor) {
+                    return editor;
+                }
             }
             if (path === "/health") {
                 return new Response("collab sync server\n", { headers: { "content-type": "text/plain", ...SECURITY_HEADERS } });
@@ -92,9 +97,8 @@ export function createApp(ext = {}) {
             if (origin && origin !== url.origin) {
                 return fail(403, "forbidden");
             }
-            if (origin && path.startsWith("/room/")) {
-                return fail(403, "forbidden"); // rooms are for the app
-            }
+            // Rooms: the app (no Origin) or this site's own web editor (Origin = this site, checked
+            // just above). A browser on another site is refused there (socket hijacking).
             // Requests that set a session cookie without one being sent must come from this
             // site's own pages (else a page elsewhere could sign a visitor into its account).
             c.origin = origin;
@@ -130,7 +134,7 @@ export function createApp(ext = {}) {
                 if (!inv || inv.expires_at < Date.now()) {
                     return fail(404, "This invite link isn't valid. It may have expired or been turned off.");
                 }
-                return json({ title: inv.title, inviter: inv.inviter, inviterId: shortId(inv.inviter_id) });
+                return json({ title: inv.title, inviter: inv.inviter, inviterId: shortId(inv.inviter_id), editor: await editorAvailable(env) });
             }
 
             // "Open in Ploq" and app sign-in codes: preview (so the app can ask first), then redeem once.
@@ -167,7 +171,13 @@ export function createApp(ext = {}) {
                 const code = await env.DB.prepare(
                     "DELETE FROM login_codes WHERE code_hash = ? AND purpose = ? AND expires_at >= ? RETURNING user_id, project_id")
                     .bind(hash, peek.purpose, now).first();
-                await env.DB.prepare("DELETE FROM login_codes WHERE expires_at < ?").bind(now).run();
+                // Expired codes are tidied after the answer is sent, not before.
+                const tidy = env.DB.prepare("DELETE FROM login_codes WHERE expires_at < ?").bind(now).run();
+                if (ctx) {
+                    ctx.waitUntil(tidy.catch((e) => console.error("login codes cleanup:", e && e.stack || e)));
+                } else {
+                    await tidy;
+                }
                 if (!code) {
                     return expired;
                 }
@@ -196,16 +206,43 @@ export function createApp(ext = {}) {
                 return previewDeviceLink(request, env, m[1]);
             }
             if (m && method === "POST") {
-                return c.siteOnly() || redeemDeviceLink(request, env, m[1]);
+                return c.siteOnly() || redeemDeviceLink(request, env, m[1], ctx);
             }
 
-            const user = await userFromRequest(request, env);
+            // A request about one score (its room, or /api/projects/<id>...) looks up the sign-in and that
+            // score, with this user's role in it, in one trip to the database instead of two or three.
+            const roomMatch = path.match(/^\/room\/([0-9a-f]{32})$/);
+            const scoreMatch = !roomMatch && path.match(/^\/api\/projects\/(p_[0-9a-f]{24})(?:\/.*)?$/);
+            let user;
+            if ((roomMatch && request.headers.get("Upgrade") === "websocket") || scoreMatch) {
+                const found = await userWithRow(request, env, (hash, since) => (roomMatch
+                    ? env.DB.prepare("SELECT p.*, m.role AS member_role FROM projects p LEFT JOIN members m "
+                        + `ON m.project_id = p.id AND m.user_id = ${SIGNED_IN_USER_ID} WHERE p.room = ?`).bind(hash, since, roomMatch[1])
+                    : env.DB.prepare("SELECT p.*, o.name AS owner_name, m.role AS member_role FROM projects p "
+                        + "LEFT JOIN users o ON o.id = p.owner_id LEFT JOIN members m "
+                        + `ON m.project_id = p.id AND m.user_id = ${SIGNED_IN_USER_ID} WHERE p.id = ?`).bind(hash, since, scoreMatch[1])));
+                user = found.user;
+                if (found.row) {
+                    const { member_role: role, ...project } = found.row;
+                    c.score = { projectId: project.id, project, role: role || null };
+                } else {
+                    // No such score: nobody's role in it (the routes answer as they would for a non-member).
+                    c.score = { projectId: roomMatch ? null : scoreMatch[1], project: null, role: null };
+                }
+            } else {
+                user = await userFromRequest(request, env);
+            }
             if (!user && path === "/api/me" && method === "GET") {
                 // Signed out: the sign-in page still needs to know which ways to sign in this server offers.
                 return json({ error: "Sign in first.", mode: config.mode, authMethods: [...config.authMethods] }, 401);
             }
             if (!user && (path.startsWith("/api/") || path.startsWith("/room/"))) {
                 return fail(401, "Sign in first.");
+            }
+            // A room joined by cookie (the web editor) must say it comes from this site: browsers always
+            // send Origin on a WebSocket, so a cookie socket without one isn't this site's page.
+            if (user && user.via === "cookie" && path.startsWith("/room/") && origin !== url.origin) {
+                return fail(403, "forbidden");
             }
             // Cookie sign-ins (browsers) may only change things from this site's own pages.
             // Bearer sign-ins (the app) send no Origin.
@@ -246,21 +283,21 @@ export function createApp(ext = {}) {
                 return json({ userId: user.id, name: user.name, mode: config.mode, authMethods: [...config.authMethods] });
             }
 
-            const handled = await handleProjects({ request, env, config, user, url, path, method, publicOrigin: PUBLIC_ORIGIN, hooks });
+            const handled = await handleProjects({ request, env, config, user, url, path, method, publicOrigin: PUBLIC_ORIGIN, hooks,
+                                                   score: c.score });
             if (handled) {
                 return handled;
             }
 
-            m = path.match(/^\/room\/([0-9a-f]{32})$/);
+            m = roomMatch;
             if (m) {
                 if (request.headers.get("Upgrade") !== "websocket") {
                     return fail(426, "expected a WebSocket upgrade");
                 }
-                const project = await env.DB.prepare("SELECT * FROM projects WHERE room = ?").bind(m[1]).first();
+                const { project, role } = c.score;
                 if (!project) {
                     return fail(404, "no such room");
                 }
-                const role = await roleIn(env, project.id, user.id);
                 if (!role) {
                     return fail(403, "not a member of this project");
                 }

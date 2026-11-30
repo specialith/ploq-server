@@ -11,6 +11,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { WebSocket } from "ws";
 
 const base = process.env.SELFHOST_URL || "http://127.0.0.1:8799";
 const origin = new URL(base).origin;
@@ -212,7 +213,7 @@ test("a score's info names its owner", async () => {
     const up = await fetch(`${base}/api/projects/upload?title=x`, { method: "POST", headers: h, body: PK });
     const { projectId } = await up.json();
     const one = await call(`/api/projects/${projectId}`, { headers: h });
-    assert.deepEqual(Object.keys(one.data).sort(), ["ownerName", "projectId", "role", "title", "updatedAt"]);
+    assert.deepEqual(Object.keys(one.data).sort(), ["ownerName", "projectId", "role", "room", "title", "updatedAt"]); // room: members only, for the web editor
     assert.equal(one.data.ownerName, "Live Lee");
 });
 
@@ -232,6 +233,87 @@ test("an invited account can own SCORE_LIMIT scores", async () => {
     assert.equal(mine.filter((p) => p.role === "owner").length, 3);
 });
 
+// --- The web editor: a browser joins a room with the site's cookie (src/core.js) ---
+const wsBase = base.replace(/^http/, "ws");
+const upgrade = (room, headers) => new Promise((res) => {
+    const w = new WebSocket(`${wsBase}/room/${room}`, { headers });
+    w.on("open", () => { w.close(); res({ status: 101 }); });
+    w.on("unexpected-response", (req, r) => {
+        let b = "";
+        r.on("data", (x) => (b += x));
+        r.on("end", () => { let data; try { data = JSON.parse(b); } catch { data = b; } res({ status: r.statusCode, data }); });
+    });
+    w.on("error", () => {});
+});
+
+test("web editor: a member joins a room by cookie from this site; other sites, no Origin and non-members are refused; the app still joins", async () => {
+    const p = await call("/api/projects", { method: "POST", token: state.admin.token, body: { title: "Web room" } });
+    assert.equal(p.status, 200);
+    const info = await call(`/api/projects/${p.data.projectId}`, { cookie: state.adminCookie });
+    assert.equal(info.status, 200);
+    assert.match(info.data.room, /^[0-9a-f]{32}$/);   // members get the room (the editor joins with it)
+    const room = info.data.room;
+
+    // the owner, by cookie, from this site's editor page
+    assert.equal((await upgrade(room, { Cookie: state.adminCookie, Origin: origin })).status, 101);
+    // another site's page with the visitor's cookie (cross-site socket hijacking)
+    const evil = await upgrade(room, { Cookie: state.adminCookie, Origin: "https://evil.example" });
+    assert.equal(evil.status, 403);
+    // a cookie without an Origin is not a browser page of this site
+    assert.equal((await upgrade(room, { Cookie: state.adminCookie })).status, 403);
+
+    // signed in, by cookie, from this site, but not a member of this score
+    const bobCookie = `ploq_session=${state.bob.token}`;
+    assert.equal((await call("/api/me", { cookie: bobCookie })).status, 200);
+    const outsider = await upgrade(room, { Cookie: bobCookie, Origin: origin });
+    assert.equal(outsider.status, 403);
+    assert.equal(outsider.data.error, "not a member of this project");
+    const peek = await call(`/api/projects/${p.data.projectId}`, { cookie: bobCookie });
+    assert.equal(peek.status, 403);
+    assert.equal(peek.data.room, undefined);
+
+    // the desktop app: Bearer token, no Origin, as before
+    assert.equal((await upgrade(room, { Authorization: `Bearer ${state.admin.token}` })).status, 101);
+    assert.equal((await upgrade(room, { Authorization: `Bearer ${state.bob.token}` })).status, 403);
+    // signed out
+    assert.equal((await upgrade(room, { Origin: origin })).status, 401);
+});
+
+test("New score: a blank piano score from the site's template, only for the signed in, from the site", async () => {
+    const r = await call("/api/projects/new", { method: "POST", cookie: state.adminCookie, headers: { Origin: origin }, body: { title: "Fresh" } });
+    assert.equal(r.status, 200);
+    assert.match(r.data.projectId, /^p_[0-9a-f]{24}$/);
+    assert.match(r.data.room, /^[0-9a-f]{32}$/);
+    assert.equal(r.data.title, "Fresh");
+    // a cookie request that changes things must come from this site
+    assert.equal((await call("/api/projects/new", { method: "POST", cookie: state.adminCookie, body: {} })).status, 403);
+    // signed out
+    assert.equal((await call("/api/projects/new", { method: "POST", headers: { Origin: origin }, body: {} })).status, 401);
+    // the room holds the template: a member downloads a real .mscz from the room's snapshot
+    const got = await new Promise((res) => {
+        const w = new WebSocket(`${wsBase}/room/${r.data.room}`, { headers: { Authorization: `Bearer ${state.admin.token}` } });
+        w.on("open", () => w.send(JSON.stringify({ type: "join", name: "T", color: "#e6194b" })));
+        w.on("message", (m) => {
+            const msg = JSON.parse(m.toString());
+            if (msg.type === "welcome") w.send(JSON.stringify({ type: "sync", since: -1 }));
+            if (msg.type === "snapshot") { w.close(); res(msg); }
+        });
+        setTimeout(() => res(null), 8000);
+    });
+    assert.ok(got, "the room sent its score");
+    const bytes = Buffer.from(got.data || "", "base64");
+    assert.equal(bytes.subarray(0, 2).toString(), "PK");
+});
+
+test("web editor: without an uploaded editor, /compose and /web answer 404", async () => {
+    assert.equal((await fetch(`${base}/compose/p_${"0".repeat(24)}`)).status, 404);
+    assert.equal((await fetch(`${base}/web/v1/MuseScoreStudio.wasm`)).status, 404);
+    // and the invite page doesn't offer "Open in browser"
+    const p = await call("/api/projects", { method: "POST", token: state.admin.token, body: { title: "No editor" } });
+    const inv = await call(`/api/projects/${p.data.projectId}/invites`, { method: "POST", token: state.admin.token });
+    assert.equal((await call(`/api/invites/${inv.data.code}`)).data.editor, false);
+});
+
 test("the whole server holds at most SERVER_SCORE_LIMIT scores, the owner's too", async () => {
     // The owner (no per-account limit) fills what's left.
     let made = 0;
@@ -244,3 +326,4 @@ test("the whole server holds at most SERVER_SCORE_LIMIT scores, the owner's too"
     assert.equal(r.status, 402);
     assert.equal(r.data.error, "This server is full (20 scores). Ask its owner to make room.");
 });
+
