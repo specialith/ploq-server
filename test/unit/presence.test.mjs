@@ -96,6 +96,69 @@ test("a colour longer than 16 characters, or not text, is left out", () => {
     assert.deepEqual(cleanPresence({ type: "selection", outlines: [], color: 255 }), { type: "selection", outlines: [] });
 });
 
+// Anchors: spots tied to the music ([tick, staff, dx, dy]) so they land right in any view mode.
+test("a cursor batch with one anchor per path point passes unchanged", () => {
+    const msg = { type: "cursor", page: 0, x: 120.5, y: 88.1, path: [100, 80, 0, 120.5, 88.1, 33],
+                  anchors: [1920, 0, -4.5, 12, 2400, 1, 3.2, -20.1] };
+    assert.deepEqual(cleanPresence(msg), msg);
+});
+
+test("an anchor away from the music (tick -1: staff is a page) passes", () => {
+    const msg = { type: "cursor", page: 0, x: 1, y: 2, path: [1, 2, 0], anchors: [-1, 0, 1, 2] };
+    assert.deepEqual(cleanPresence(msg), msg);
+});
+
+for (const [why, anchors] of [
+    ["fewer anchors than path points", [0, 0, 1, 1]],
+    ["a fractional tick", [0.5, 0, 1, 1, 0, 0, 1, 1]],
+    ["a tick below -1", [-2, 0, 1, 1, 0, 0, 1, 1]],
+    ["a negative staff", [0, -1, 1, 1, 0, 0, 1, 1]],
+    ["an offset far off any page", [0, 0, 2e6, 1, 0, 0, 1, 1]],
+    ["something that isn't a number", [0, 0, "1", 1, 0, 0, 1, 1]],
+    ["something that isn't a list", "anchors"],
+]) {
+    test(`cursor anchors with ${why} are left out; the path still passes`, () => {
+        const msg = { type: "cursor", page: 0, x: 1, y: 1, path: [0, 0, 0, 1, 1, 10], anchors };
+        assert.deepEqual(cleanPresence(msg), { type: "cursor", page: 0, x: 1, y: 1, path: [0, 0, 0, 1, 1, 10] });
+    });
+}
+
+test("anchors without a usable path are left out with it", () => {
+    assert.deepEqual(cleanPresence({ type: "cursor", page: 0, x: 1, y: 1, path: [0, 0, 1e15], anchors: [0, 0, 1, 1] }),
+                     { type: "cursor", page: 0, x: 1, y: 1 });
+});
+
+test("a range selection passes with its outlines", () => {
+    const msg = { type: "selection", outlines: [[0, 10, 20, 300, 40]], range: [0, 3840, 0, 2] };
+    assert.deepEqual(cleanPresence(msg), msg);
+});
+
+for (const [why, range] of [
+    ["an end before its start", [3840, 0, 0, 2]],
+    ["no staves", [0, 3840, 1, 1]],
+    ["a fractional tick", [0, 1.5, 0, 1]],
+    ["three numbers", [0, 3840, 0]],
+]) {
+    test(`a selection range with ${why} is left out`, () => {
+        assert.deepEqual(cleanPresence({ type: "selection", outlines: [], range }), { type: "selection", outlines: [] });
+    });
+}
+
+test("anchored selection boxes pass; boxes no app would send are left out", () => {
+    const good = [1920, 0, -3, -8.5, 12, 30];
+    const msg = { type: "selection", outlines: [], boxes: [good, [0, 0, 1, 1, -5, 5], [0.5, 0, 1, 1, 5, 5], [0, 0, 1, 1, 5], "box"] };
+    assert.deepEqual(cleanPresence(msg), { type: "selection", outlines: [], boxes: [good] });
+});
+
+test("an empty boxes list (nothing selected) passes", () => {
+    assert.deepEqual(cleanPresence({ type: "selection", outlines: [], boxes: [] }), { type: "selection", outlines: [], boxes: [] });
+});
+
+test("at most 300 anchored boxes are passed on", () => {
+    const boxes = Array.from({ length: 301 }, (_, i) => [i, 0, 0, 0, 5, 5]);
+    assert.equal(cleanPresence({ type: "selection", outlines: [], boxes }).boxes.length, 300);
+});
+
 test("any other message type is dropped", () => {
     assert.equal(cleanPresence({ type: "welcome", clientId: 1 }), null);
 });
